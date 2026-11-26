@@ -1,0 +1,126 @@
+name: Storefront SEO checks
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 1 * * 1'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/storefront-seo.yml']
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Check public storefront URLs
+        run: |
+          python3 - <<'PY'
+          import re
+          import time
+          from html.parser import HTMLParser
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+
+          BASE = 'https://larvender.com'
+          PAGES = ('/', '/collections/carry-on', '/collections/luggage-set',
+                   '/pages/faqs', '/collections/all?view=lv-guide')
+          BOTS = ('Googlebot', 'OAI-SearchBot')
+
+          def fetch(path):
+              request = Request(BASE + path, headers={'User-Agent': 'LARVENDER-Storefront-Check/1.0'})
+              for delay in (0, 3, 10):
+                  time.sleep(delay)
+                  try:
+                      with urlopen(request, timeout=15) as response:
+                          return response.url, response.headers, response.read(4_000_000).decode('utf-8', 'replace')
+                  except HTTPError as error:
+                      if error.code not in (429, 500, 502, 503, 504):
+                          raise
+                      last_error = error
+                  except (URLError, TimeoutError) as error:
+                      last_error = error
+              raise last_error
+
+          class Signals(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.canonicals = []
+                  self.robots = []
+
+              def handle_starttag(self, tag, attributes):
+                  attrs = {key: value or '' for key, value in attributes}
+                  if tag == 'link' and 'canonical' in attrs.get('rel', '').lower().split():
+                      self.canonicals.append(attrs.get('href', ''))
+                  if tag == 'meta' and attrs.get('name', '').lower() in ('robots', 'googlebot', 'oai-searchbot'):
+                      self.robots.append(attrs.get('content', ''))
+
+          def robots_groups(body):
+              groups = []
+              agents, rules = [], []
+              for line in body.splitlines():
+                  key, _, value = line.split('#', 1)[0].partition(':')
+                  key, value = key.strip().lower(), value.strip()
+                  if key == 'user-agent':
+                      if rules:
+                          groups.append((agents, rules))
+                          agents, rules = [], []
+                      agents.append(value.lower())
+                  elif agents and key in ('allow', 'disallow'):
+                      rules.append((value, key == 'allow'))
+              return groups + [(agents, rules)]
+
+          def allowed(groups, bot, path):
+              bot = bot.lower()
+              named = [rules for agents, rules in groups if bot in agents]
+              applicable = named or [rules for agents, rules in groups if '*' in agents]
+              matches = []
+              for rules in applicable:
+                  for pattern, allow in rules:
+                      if not pattern:
+                          continue
+                      endpoint = pattern.endswith('$')
+                      literal = pattern[:-1] if endpoint else pattern
+                      expression = re.escape(literal).replace(r'\*', '.*')
+                      if re.match(expression + ('$' if endpoint else ''), path):
+                          matches.append((len(literal.replace('*', '')), allow))
+              return max(matches, default=(0, True))[1]
+
+          errors = []
+          groups = []
+          try:
+              _, _, robots = fetch('/robots.txt')
+              groups = robots_groups(robots)
+              print('Fetched robots.txt')
+          except (URLError, TimeoutError) as error:
+              errors.append(f'/robots.txt: {error}')
+
+          for path in PAGES:
+              for bot in BOTS:
+                  if not allowed(groups, bot, path):
+                      errors.append(f'robots.txt blocks {bot} from {path}')
+              try:
+                  final, headers, body = fetch(path)
+              except (URLError, TimeoutError) as error:
+                  errors.append(f'{path}: {error}')
+                  continue
+              signals = Signals()
+              signals.feed(body)
+              print(f'{path} -> {final}; canonical: {signals.canonicals}')
+              if final != BASE + path:
+                  errors.append(f'{path}: unexpected final URL {final}')
+              directives = signals.robots + headers.get_all('X-Robots-Tag', [])
+              if any(re.search(r'\b(?:noindex|none)\b', value, re.I) for value in directives):
+                  errors.append(f'{path}: found an indexing restriction {directives}')
+              expected = [BASE + path]
+              if path.endswith('?view=lv-guide') and signals.canonicals == [BASE + '/collections/all']:
+                  print('::warning::The packing guide declares the catalog URL as canonical.')
+              elif signals.canonicals != expected:
+                  errors.append(f'{path}: expected canonical {expected}, got {signals.canonicals}')
+
+          for error in errors:
+              print(f'::error::{error}')
+          raise SystemExit(bool(errors))
+          PY
